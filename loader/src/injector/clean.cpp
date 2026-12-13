@@ -25,6 +25,7 @@
 
 #include "atexit.hpp"
 #include "cfi.hpp"
+#include "dl.hpp"
 #include "fossil.hpp"
 #include "logging.hpp"
 #include "solist.hpp"
@@ -57,14 +58,15 @@ void clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded
     }
 }
 
-// True if config.prop contains a line matching exactly "key=value".
-static bool config_line_present(const char *key, const char *value) {
+// Reads the trimmed value of the last `key=...` line in config.prop into `out`.
+bool read_config_value(const char *key, char *out, size_t out_len) {
+    if (key == nullptr || key[0] == '\0' || out == nullptr || out_len == 0) return false;
+    out[0] = '\0';
+
     FILE *fp = fopen(kConfigPath, "re");
     if (fp == nullptr) return false;
 
-    char needle[64];
-    snprintf(needle, sizeof(needle), "%s=%s", key, value);
-
+    const size_t key_len = strlen(key);
     char line[128];
     bool found = false;
     while (fgets(line, sizeof(line), fp) != nullptr) {
@@ -73,24 +75,60 @@ static bool config_line_present(const char *key, const char *value) {
                               end[-1] == '\t')) {
             *--end = '\0';
         }
-        if (strcmp(line, needle) == 0) {
+        if (strncmp(line, key, key_len) == 0 && line[key_len] == '=') {
+            snprintf(out, out_len, "%s", line + key_len + 1);
             found = true;
-            break;
         }
     }
     fclose(fp);
     return found;
 }
 
-bool is_anonymous_memory_enabled() { return config_line_present("anonymous_memory", "1"); }
+namespace {
+std::atomic<bool> g_has_config_overrides{false};
+std::atomic<bool> g_override_anon_mem{false};
+std::atomic<bool> g_override_custom_linker{false};
+std::atomic<bool> g_override_lsplt_engine{false};
+}  // namespace
+
+void set_config_overrides(bool anon_mem, bool custom_linker, bool lsplt_engine) {
+    g_override_anon_mem.store(anon_mem, std::memory_order_relaxed);
+    g_override_custom_linker.store(custom_linker, std::memory_order_relaxed);
+    g_override_lsplt_engine.store(lsplt_engine, std::memory_order_relaxed);
+    g_has_config_overrides.store(true, std::memory_order_release);
+}
+
+// True if config.prop configures `key` to match `value` exactly.
+static bool config_line_present(const char *key, const char *value) {
+    char actual[64];
+    return value != nullptr && read_config_value(key, actual, sizeof(actual)) &&
+           strcmp(actual, value) == 0;
+}
+
+bool is_anonymous_memory_enabled() {
+    if (g_has_config_overrides.load(std::memory_order_acquire)) {
+        return g_override_anon_mem.load(std::memory_order_relaxed);
+    }
+    return config_line_present("anonymous_memory", "1");
+}
 
 // Opt-in, like anonymous_memory: the custom module loader (loader/src/linker/) is
 // experimental, so a missing config.prop (fresh install) or a config without the key
 // keeps the plain android_dlopen_ext path until the WebUI explicitly turns it on.
-bool is_custom_linker_enabled() { return config_line_present("custom_linker", "1"); }
+bool is_custom_linker_enabled() {
+    if (g_has_config_overrides.load(std::memory_order_acquire)) {
+        return g_override_custom_linker.load(std::memory_order_relaxed);
+    }
+    return config_line_present("custom_linker", "1");
+}
 
 // PLT hook engine for ZN modules: yukiplt (default), bytehook, or lsplt.
-bool is_lsplt_engine_configured() { return config_line_present("plt_engine", "lsplt"); }
+bool is_lsplt_engine_configured() {
+    if (g_has_config_overrides.load(std::memory_order_acquire)) {
+        return g_override_lsplt_engine.load(std::memory_order_relaxed);
+    }
+    return config_line_present("plt_engine", "lsplt");
+}
 
 static size_t page_size() {
     long sz = sysconf(_SC_PAGESIZE);
@@ -361,6 +399,14 @@ static int anonymize_ranges(const MapRange *ranges, int nr, bool clear_write_per
         // this process and have nothing to do with our module. Downgrading one of
         // those breaks its owner the next time it writes to memory it still believes
         // is writable.
+        if (ranges[i].prot & PROT_EXEC) {
+            // Flush the newly copied pages to PoU before mprotect/mremap publishes them
+            // at `addr`, eliminating any brief window where another thread could fetch
+            // stale data before the post-mremap VA invalidation completes.
+            __builtin___clear_cache(reinterpret_cast<char *>(copy),
+                                    reinterpret_cast<char *>(copy) + size);
+        }
+
         if (mprotect(copy, size, final_prot) != 0) {
             PLOGE("maps-spoof: set replacement permissions failed [%p, %p]", addr,
                   reinterpret_cast<void *>(ranges[i].end));
@@ -569,7 +615,12 @@ void spoof_module_maps(bool clear_write_permission) {
     // unscoped /proc/self/maps rescan for "any RWX entry", which would also catch other
     // subsystems' legitimate RWX mappings that happen to exist in this process (ART's JIT
     // cache, a GPU shader compiler cache, ...) and have nothing to do with our module.
-    constexpr std::array paths{"jit-cache-zygisk", "zygisk-module", "zn-module"};
+    constexpr std::array paths{
+        kZygiskModuleMapsPrefix,
+        kZnModuleMapsPrefix,
+        kZygiskModuleFallbackMapsPrefix,
+        kZnModuleFallbackMapsPrefix,
+    };
     for (const char *path : paths) {
         spoof_virtual_maps(path, /*private_only=*/true, clear_write_permission);
     }

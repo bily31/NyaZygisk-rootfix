@@ -112,7 +112,6 @@ extract "$ZIPFILE" 'post-fs-data.sh'           "$MODPATH"
 extract "$ZIPFILE" 'late-load.sh'              "$MODPATH"
 extract "$ZIPFILE" 'post-mount.sh'             "$MODPATH"
 extract "$ZIPFILE" 'hotinstall.sh'            "$MODPATH"
-extract "$ZIPFILE" 'zygisk-init.sh'            "$MODPATH"
 extract "$ZIPFILE" 'service.sh'                "$MODPATH"
 extract "$ZIPFILE" 'uninstall.sh'              "$MODPATH"
 extract "$ZIPFILE" 'emulated-soft-reboot.sh'   "$MODPATH"
@@ -166,6 +165,7 @@ if [ "$ARCH" = "x64" ]; then
   extract "$ZIPFILE" 'bin/x86_64/zygiskd' "$MODPATH/bin" true
   mv "$MODPATH/bin/zygiskd" "$MODPATH/bin/zygiskd64"
   extract "$ZIPFILE" 'lib/x86_64/libzygisk.so' "$MODPATH/lib64" true
+  extract "$ZIPFILE" 'lib/x86_64/libsys_bridge.so' "$MODPATH/lib64" true
   extract "$ZIPFILE" 'lib/x86_64/libzygisk_ptrace.so' "$MODPATH/bin" true
   mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 elif [ "$ARCH" = "arm" ]; then
@@ -173,6 +173,7 @@ elif [ "$ARCH" = "arm" ]; then
   extract "$ZIPFILE" 'bin/armeabi-v7a/zygiskd' "$MODPATH/bin" true
   mv "$MODPATH/bin/zygiskd" "$MODPATH/bin/zygiskd32"
   extract "$ZIPFILE" 'lib/armeabi-v7a/libzygisk.so' "$MODPATH/lib" true
+  extract "$ZIPFILE" 'lib/armeabi-v7a/libsys_bridge.so' "$MODPATH/lib" true
   extract "$ZIPFILE" 'lib/armeabi-v7a/libzygisk_ptrace.so' "$MODPATH/bin" true
   mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace32"
 elif [ "$ARCH" = "arm64" ]; then
@@ -180,6 +181,7 @@ elif [ "$ARCH" = "arm64" ]; then
   extract "$ZIPFILE" 'bin/arm64-v8a/zygiskd' "$MODPATH/bin" true
   mv "$MODPATH/bin/zygiskd" "$MODPATH/bin/zygiskd64"
   extract "$ZIPFILE" 'lib/arm64-v8a/libzygisk.so' "$MODPATH/lib64" true
+  extract "$ZIPFILE" 'lib/arm64-v8a/libsys_bridge.so' "$MODPATH/lib64" true
   extract "$ZIPFILE" 'lib/arm64-v8a/libzygisk_ptrace.so' "$MODPATH/bin" true
   mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 elif [ "$ARCH" = "riscv64" ]; then
@@ -187,6 +189,7 @@ elif [ "$ARCH" = "riscv64" ]; then
   extract "$ZIPFILE" 'bin/riscv64/zygiskd' "$MODPATH/bin" true
   mv "$MODPATH/bin/zygiskd" "$MODPATH/bin/zygiskd64"
   extract "$ZIPFILE" 'lib/riscv64/libzygisk.so' "$MODPATH/lib64" true
+  extract "$ZIPFILE" 'lib/riscv64/libsys_bridge.so' "$MODPATH/lib64" true
   extract "$ZIPFILE" 'lib/riscv64/libzygisk_ptrace.so' "$MODPATH/bin" true
   mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 fi
@@ -197,6 +200,7 @@ set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/lib64" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 set_perm "$MODPATH/spoof.prop" 0 0 0600
+set_perm "$MODPATH/late-load.sh" 0 0 0755
 
 # If Huawei's Maple is enabled, system_server is created with a special way which is out of Zygisk's control
 HUAWEI_MAPLE_ENABLED=$(grep_prop ro.maple.enable)

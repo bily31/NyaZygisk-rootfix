@@ -178,8 +178,14 @@ void CacheMountNamespace(pid_t pid) {
         PLOGE("CacheMountNamespace");
         return;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace);
-    socket_utils::write_u32(fd, (uint32_t) pid);
+    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace) ||
+        !socket_utils::write_u32(fd, (uint32_t) pid)) {
+        PLOGE("CacheMountNamespace: write request");
+        return;
+    }
+    if (socket_utils::read_u8(fd) == 0) {
+        LOGW("CacheMountNamespace: daemon failed to cache mount namespaces for pid %d", pid);
+    }
 }
 
 // Returns the file descriptor >= 0 on success, or -1 on failure.
@@ -315,15 +321,16 @@ int ConnectZnCompanionViaBroker(int broker_fd) {
     return -1;
 }
 
-std::vector<ZnPlanEntry> GetZnPlan(const std::string& process_name, const std::string& process_path,
-                                   uint8_t retry) {
+static std::vector<ZnPlanEntry> request_zn_plan(SocketAction action,
+                                                const std::string& process_name,
+                                                const std::string& process_path, uint8_t retry) {
     std::vector<ZnPlanEntry> entries;
     UniqueFd fd = Connect(retry);
     if (fd == -1) {
         PLOGE("GetZnPlan: Connect");
         return entries;
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::GetZnPlan) ||
+    if (!socket_utils::write_u8(fd, static_cast<uint8_t>(action)) ||
         !socket_utils::write_string(fd, process_name) ||
         !socket_utils::write_string(fd, process_path)) {
         PLOGE("GetZnPlan: write request");
@@ -334,14 +341,24 @@ std::vector<ZnPlanEntry> GetZnPlan(const std::string& process_name, const std::s
     for (size_t i = 0; i < count; ++i) {
         std::string lib_path = socket_utils::read_string(fd);
         uint8_t companion = socket_utils::read_u8(fd);
-        int memfd = socket_utils::recv_fd(fd);
-        if (memfd < 0) {
+        int lib_fd = socket_utils::recv_fd(fd);
+        if (lib_fd < 0) {
             LOGE("GetZnPlan: failed to receive FD for module %s", lib_path.c_str());
             continue;
         }
-        entries.emplace_back(std::move(lib_path), companion != 0, memfd);
+        entries.emplace_back(std::move(lib_path), companion != 0, lib_fd);
     }
     return entries;
+}
+
+std::vector<ZnPlanEntry> GetZnPlan(const std::string& process_name, const std::string& process_path,
+                                   uint8_t retry) {
+    return request_zn_plan(SocketAction::GetZnPlan, process_name, process_path, retry);
+}
+
+std::vector<ZnPlanEntry> GetZnFilePlan(const std::string& process_name,
+                                       const std::string& process_path, uint8_t retry) {
+    return request_zn_plan(SocketAction::GetZnFilePlan, process_name, process_path, retry);
 }
 
 void ReportZnModule(const std::string& lib_path, bool injected) {

@@ -319,6 +319,14 @@ struct ZygiskContext {
     bool plt_hook_commit();
 
     static bool update_mount_namespace(zygiskd::MountNamespace namespace_type);
+
+    /// Drops remaining root/module bind mounts inside this child's newly unshared namespace.
+    ///
+    /// Because Android only applies `MS_SLAVE | MS_REC` after `unshare(CLONE_NEWNS)` returns,
+    /// this breaks shared mount propagation (`MS_SLAVE | MS_REC` on `/`) before detaching mounts
+    /// that appeared after the `zygote_unmounted_times` budget or aborted the zygote-side pass,
+    /// complementing the cached `Clean` namespace path without affecting zygote or `init`.
+    static bool clean_module_mount_traces();
 };
 
 std::vector<lsplt::MapInfo> scan_map_infos();
@@ -337,6 +345,8 @@ struct HookContext {
     bool anonymous_memory_enabled = false;
     bool should_unmap = false;
     bool skip_hooking_unloader = false;
+    bool unloader_hooked = false;
+    bool unloader_attempted = false;
     size_t zygote_unmounted_times = 0;
     std::vector<lsplt::MapInfo> cached_map_infos = {};
     std::vector<std::tuple<dev_t, ino_t, const char *, void **>> plt_backup;
@@ -344,8 +354,8 @@ struct HookContext {
 
     HookContext(void *start_addr, size_t block_size);
 
-    void hook_plt();
-    void hook_unloader();
+    bool hook_plt();
+    bool hook_unloader();
     void restore_plt_hook();
     void hook_zygote_jni();
     void restore_zygote_hook(JNIEnv *env);
@@ -353,5 +363,4 @@ struct HookContext {
 
 private:
     void register_hook(dev_t dev, ino_t inode, const char *symbol, void *new_func, void **old_func);
-    void register_hook_optional(dev_t dev, ino_t inode, const char *symbol, void *new_func, void **old_func);
 };

@@ -2,21 +2,11 @@
 
 #include "trace.hpp"
 
-void init_monitor();
-bool trace_target(int pid, TraceMode mode);
+bool trace_target(int pid, TraceMode mode, bool *hooked = nullptr, bool require_idle = false,
+                  bool *deferred = nullptr);
 
-enum Command {
-    START = 1,
-    STOP = 2,
-    EXIT = 3,
-    // sent from daemon
-    ZYGOTE_INJECTED = 4,
-    DAEMON_SET_INFO = 5,
-    DAEMON_SET_ERROR_INFO = 6,
-    SYSTEM_SERVER_STARTED = 7,
-    // Arm against an already-running system: refresh the daemon's module snapshot and
-    // live-attach to whichever of zygote and system_server are up but not yet injected.
-    // This is the single late-start entry point, whether it arrives from a KernelSU
-    // late-load stage script or from a root shell on a build with no root solution.
-    REARM = 8
-};
+inline constexpr int TRACE_OK = 0;
+inline constexpr int TRACE_FAILED = 1;
+inline constexpr int TRACE_MAPPED_ONLY = 2;
+inline constexpr int TRACE_DEFERRED = 3;
+inline constexpr int TRACE_ROLLBACK_FAILED = 4;

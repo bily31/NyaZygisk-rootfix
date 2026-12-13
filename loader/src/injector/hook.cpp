@@ -7,9 +7,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <unwind.h>
-#include <fcntl.h>
 #include <atomic>
-#include <cstdarg>
 #include <string>
 #include <vector>
 
@@ -22,7 +20,6 @@
 #include "misc.hpp"
 #include "module.hpp"
 #include "module_loader.hpp"
-#include "tracer_pid.hpp"
 #include "zn_hook.hpp"
 #include "zn_loader.hpp"
 #include "zygisk.hpp"
@@ -153,6 +150,7 @@ DCL_HOOK_FUNC(int, fork) {
 // Unmount stuffs in the process's private mount namespace
 DCL_HOOK_FUNC(static int, unshare, int flags) {
     int saved_errno = errno;
+    bool clean_after_unshare = false;
     if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE)) {
         bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
                               (g_ctx->flags & DO_REVERT_UNMOUNT);
@@ -163,13 +161,27 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
         // However, checking via `check_zygote_traces` frequently is unnecessary for most users.
         bool is_zygote_clean =
             g_hook->zygote_unmounted_times > 0 && g_hook->zygote_traces.size() == 0;
-        if (should_unmount && !is_zygote_clean) {
-            ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+        if (should_unmount) {
+            if (!is_zygote_clean) {
+                ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+            }
+            // The zygote verdict is cached for the whole boot: a module that bind-mounts over a
+            // system file after the scan rounds ran out (LSPosed's dex2oat wrappers over
+            // /apex/com.android.art/bin, or any overlay whose unmount aborted the zygote path)
+            // would otherwise stay visible in DenyList processes. Re-check after the unshare below
+            // so the removal happens in this process' private namespace only.
+            clean_after_unshare = true;
         }
     }
 
     errno = saved_errno;
-    return old_unshare(flags);
+    const int ret = old_unshare(flags);
+    if (ret == 0 && clean_after_unshare) {
+        const int post_errno = errno;
+        ZygiskContext::clean_module_mount_traces();
+        errno = post_errno;
+    }
+    return ret;
 }
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
@@ -179,7 +191,10 @@ DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *defau
     if (unloader_triggered.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         
         if (!g_hook->skip_hooking_unloader) {
-            g_hook->hook_unloader();
+            if (!g_hook->hook_unloader()) {
+                unloader_triggered.store(false, std::memory_order_release);
+                return old_property_get(key, value, default_value);
+            }
             g_hook->skip_hooking_unloader = true;
 
             for (auto it = g_hook->plt_backup.rbegin(); it != g_hook->plt_backup.rend(); ++it) {
@@ -213,6 +228,9 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
             // Surviving custom-linker modules bind dl_iterate_phdr / dladdr / dlsym /
             // dlclose through their GOT to interpose.cpp inside libzygisk.so, and ZN
             // modules / ByteHook trampolines retain function pointers into libzygisk.so.
+            // Conversely, Denylist / Excluded apps (with no pre-fork ZN modules) keep
+            // both predicates false and fall through to the musttail munmap() below
+            // with zero residual VMAs and zero StubPool slabs.
             LOGV("keep libzygisk.so mapped: custom-linker or ZN/ByteHook state still resident");
             g_hook->should_unmap = false;
         }
@@ -252,11 +270,12 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
 
 #undef DCL_HOOK_FUNC
 
-void trigger_zygote_hooks() {
+bool trigger_zygote_hooks() {
     LOGI("triggering zygote hook sequence");
-    new_strdup(kZygoteInit);
+    free(new_strdup(kZygoteInit));
     char buf[92];
     new_property_get("ro.product.cpu.abi", buf, "0");
+    return g_hook->skip_hooking_unloader;
 }
 
 // -----------------------------------------------------------------
@@ -336,63 +355,6 @@ inline void *unwind_get_region_start(_Unwind_Context *ctx) {
     return reinterpret_cast<void *>(fp);
 }
 
-using OpenFn = int (*)(const char *, int, ...);
-static OpenFn old_open = nullptr;
-
-static int new_open(const char *pathname, int flags, ...) {
-    mode_t mode = 0;
-    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
-        va_list args;
-        va_start(args, flags);
-        mode = static_cast<mode_t>(va_arg(args, int));
-        va_end(args);
-    }
-    int fd = old_open ? old_open(pathname, flags, mode) : ::open(pathname, flags, mode);
-    if (fd >= 0 && tracer_pid::is_status_path(pathname)) {
-        tracer_pid::track_fd(fd);
-    }
-    return fd;
-}
-
-using OpenatFn = int (*)(int, const char *, int, ...);
-static OpenatFn old_openat = nullptr;
-
-static int new_openat(int dirfd, const char *pathname, int flags, ...) {
-    mode_t mode = 0;
-    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
-        va_list args;
-        va_start(args, flags);
-        mode = static_cast<mode_t>(va_arg(args, int));
-        va_end(args);
-    }
-    int fd = old_openat ? old_openat(dirfd, pathname, flags, mode) : ::openat(dirfd, pathname, flags, mode);
-    if (fd >= 0 && tracer_pid::is_status_path(pathname)) {
-        tracer_pid::track_fd(fd);
-    }
-    return fd;
-}
-
-using CloseFn = int (*)(int);
-static CloseFn old_close = nullptr;
-
-static int new_close(int fd) {
-    if (fd >= 0) {
-        tracer_pid::untrack_fd(fd);
-    }
-    return old_close ? old_close(fd) : ::close(fd);
-}
-
-using ReadFn = ssize_t (*)(int, void *, size_t);
-static ReadFn old_read = nullptr;
-
-static ssize_t new_read(int fd, void *buf, size_t count) {
-    ssize_t ret = old_read ? old_read(fd, buf, count) : ::read(fd, buf, count);
-    if (ret > 0 && buf != nullptr && tracer_pid::is_tracked_fd(fd)) {
-        tracer_pid::sanitize_tracer_pid(static_cast<char *>(buf), static_cast<size_t>(ret));
-    }
-    return ret;
-}
-
 // -----------------------------------------------------------------
 
 void HookContext::register_hook(dev_t dev, ino_t inode, const char *symbol, void *new_func,
@@ -404,20 +366,13 @@ void HookContext::register_hook(dev_t dev, ino_t inode, const char *symbol, void
     plt_backup.emplace_back(dev, inode, symbol, old_func);
 }
 
-void HookContext::register_hook_optional(dev_t dev, ino_t inode, const char *symbol, void *new_func,
-                                         void **old_func) {
-    if (lsplt::RegisterHook(dev, inode, symbol, new_func, old_func)) {
-        plt_backup.emplace_back(dev, inode, symbol, old_func);
-    }
-}
-
 #define PLT_HOOK_REGISTER_SYM(DEV, INODE, SYM, NAME)                                               \
     register_hook(DEV, INODE, SYM, reinterpret_cast<void *>(new_##NAME),                           \
                   reinterpret_cast<void **>(&old_##NAME))
 
 #define PLT_HOOK_REGISTER(DEV, INODE, NAME) PLT_HOOK_REGISTER_SYM(DEV, INODE, #NAME, NAME)
 
-void HookContext::hook_plt() {
+bool HookContext::hook_plt() {
     ino_t android_runtime_inode = 0;
     dev_t android_runtime_dev = 0;
 
@@ -430,45 +385,25 @@ void HookContext::hook_plt() {
         }
     }
 
+    if (!android_runtime_inode) return false;
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, fork);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, unshare);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, strdup);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, property_get);
 
-    // Precise FD-tracked TracerPid sanitization hooks on relevant runtime libraries
-    for (const auto &map : cached_map_infos) {
-        if (map.offset != 0 || !map.is_private || !(map.perms & PROT_READ)) continue;
-        if (map.path.ends_with("/libzygisk.so") || map.path.ends_with("/libc.so")) continue;
-
-        if (map.path.ends_with("/libandroid_runtime.so") ||
-            map.path.ends_with("/libart.so") ||
-            map.path.ends_with("/libjavacore.so") ||
-            map.path.ends_with("/libopenjdk.so") ||
-            map.path.ends_with("/libbase.so")) {
-            register_hook_optional(map.dev, map.inode, "open",
-                                   reinterpret_cast<void *>(new_open),
-                                   reinterpret_cast<void **>(&old_open));
-            register_hook_optional(map.dev, map.inode, "openat",
-                                   reinterpret_cast<void *>(new_openat),
-                                   reinterpret_cast<void **>(&old_openat));
-            register_hook_optional(map.dev, map.inode, "close",
-                                   reinterpret_cast<void *>(new_close),
-                                   reinterpret_cast<void **>(&old_close));
-            register_hook_optional(map.dev, map.inode, "read",
-                                   reinterpret_cast<void *>(new_read),
-                                   reinterpret_cast<void **>(&old_read));
-        }
-    }
-
-    if (!lsplt::CommitHook(cached_map_infos)) LOGE("HookContext::hook_plt failed");
+    const bool committed = lsplt::CommitHook(cached_map_infos);
+    if (!committed) LOGE("HookContext::hook_plt failed");
 
     // Remove unhooked methods
     plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
                                     [](auto &t) { return *std::get<3>(t) == nullptr; }),
                      plt_backup.end());
+    return committed && plt_backup.size() == 4 && old_fork && old_unshare && old_strdup &&
+           old_property_get;
 }
 
-void HookContext::hook_unloader() {
+bool HookContext::hook_unloader() {
+    if (unloader_attempted) return unloader_hooked;
     ino_t art_inode = 0;
     dev_t art_dev = 0;
 
@@ -481,10 +416,15 @@ void HookContext::hook_unloader() {
         }
     }
 
+    if (!art_inode) return false;
+    unloader_attempted = true;
     PLT_HOOK_REGISTER(art_dev, art_inode, pthread_attr_setstacksize);
     if (!lsplt::CommitHook(cached_map_infos)) {
         LOGE("HookContext::hook_unloader failed");
+        return false;
     }
+    unloader_hooked = old_pthread_attr_setstacksize != nullptr;
+    return unloader_hooked;
 }
 
 void HookContext::restore_plt_hook() {
@@ -652,9 +592,14 @@ void HookContext::restore_zygote_hook(JNIEnv *env) {
 
 // -----------------------------------------------------------------
 
-void hook_entry(void *start_addr, size_t block_size) {
+bool hook_entry(void *start_addr, size_t block_size) {
     g_hook = new HookContext(start_addr, block_size);
-    g_hook->hook_plt();
+    if (!g_hook->hook_plt()) {
+        g_hook->restore_plt_hook();
+        delete g_hook;
+        g_hook = nullptr;
+        return false;
+    }
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
@@ -673,6 +618,7 @@ void hook_entry(void *start_addr, size_t block_size) {
              "ptracer's size %zu",
              (void *) reserved_base, start_addr, block_size);
     }
+    return true;
 }
 
 void hookJniNativeMethods(JNIEnv *env, const char *clz, JNINativeMethod *methods, int numMethods) {

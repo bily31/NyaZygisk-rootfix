@@ -419,7 +419,7 @@ void ZygiskContext::run_modules_pre() {
     for (size_t i = 0; i < size; i++) {
         auto &m = ms[i];
         bool via_system = false;
-        void *handle = modloader::Dlopen(m.memfd, "zygisk-module", &via_system);
+        void *handle = modloader::Dlopen(m.memfd, kZygiskModuleMemfdName, &via_system);
         if (!handle) continue;
         void *entry = modloader::Dlsym(handle, "zygisk_module_entry");
         if (!entry) {
@@ -490,11 +490,10 @@ void ZygiskContext::run_modules_post() {
         LOGV("modules unloaded: %zu/%zu (system-loaded: %zu)", modules_unloaded, modules.size(),
              system_loaded);
         if (modules_unloaded > 0 || extra_system_unloaded > 0) clean_libc_trace();
-        // "zygisk-module" is the memfd name (zygiskd.rs:264); b4d31ab fixed the same
-        // stale needle in spoof_virtual_maps but missed this call site. Custom-linker
-        // modules are not in solist, so only scrub when something went through fallback.
+        // Custom-linker modules are not in solist, so only scrub when something went
+        // through the system loader fallback.
         if (system_loaded > 0) {
-            clean_linker_trace("zygisk-module", system_loaded, system_unloaded, true);
+            clean_linker_trace(kZygiskModuleMemfdName, system_loaded, system_unloaded, true);
         }
         if (g_hook != nullptr) {
             g_hook->should_spoof_maps =
@@ -640,6 +639,34 @@ bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_f
         return true;
     }
 
+    // On older Android releases without a separate runtime mount namespace, zygote runs
+    // directly inside init's mount namespace (or holds non-slave MS_SHARED mounts).
+    // Unmounting there would strip root binaries globally; fall back to per-app Clean setns.
+    struct stat self_ns{}, init_ns{};
+    if (stat("/proc/self/ns/mnt", &self_ns) != 0) {
+        if (errno == ENOENT) {
+            LOGV("abort unmounting zygote: /proc/self/ns/mnt unavailable");
+            return true;
+        }
+    } else if (stat("/proc/1/ns/mnt", &init_ns) == 0 &&
+               self_ns.st_dev == init_ns.st_dev && self_ns.st_ino == init_ns.st_ino) {
+        LOGV("abort unmounting zygote: shares mount namespace with init");
+        return true;
+    }
+
+    bool has_non_slave_shared = false;
+    for (const auto &trace : traces) {
+        if (trace.vfs_options.find("shared:") != std::string::npos &&
+            trace.vfs_options.find("master:") == std::string::npos) {
+            has_non_slave_shared = true;
+            break;
+        }
+    }
+    if (has_non_slave_shared) {
+        LOGV("abort unmounting zygote: trace mount has non-slave MS_SHARED propagation");
+        return true;
+    }
+
     // Font overlay modules may mount files that the framework needs during early boot.
     // Detaching them from zygote can cause crashes; fall back to per-process setns instead.
     bool has_font_overlay = std::any_of(traces.begin(), traces.end(), [](const mount_info &trace) {
@@ -764,5 +791,35 @@ bool ZygiskContext::update_mount_namespace(zygiskd::MountNamespace namespace_typ
 
     close(ns_fd);
     return true;
+}
+
+bool ZygiskContext::clean_module_mount_traces() {
+    if (g_ctx == nullptr) return false;
+    constexpr uint32_t kKnownRoots =
+        PROCESS_ROOT_IS_MAGISK | PROCESS_ROOT_IS_KSU | PROCESS_ROOT_IS_APATCH;
+    if ((g_ctx->info_flags & kKnownRoots) == 0) {
+        // Without a root implementation there is no way to tell module mounts from system ones.
+        return false;
+    }
+    // `unshare(CLONE_NEWNS)` clones the mount table while preserving `MS_SHARED` peer groups,
+    // and Android only applies `MS_SLAVE | MS_REC` after `unshare()` returns. Break shared
+    // propagation first so `umount2(MNT_DETACH)` stays strictly private to this child.
+    auto traces = check_zygote_traces(g_ctx->info_flags, 0);
+    if (traces.empty()) return false;
+    if (mount(nullptr, "/", nullptr, MS_SLAVE | MS_REC, nullptr) != 0) {
+        PLOGE("clean_module_mount_traces: mount(/, MS_SLAVE|MS_REC) failed; aborting unmount");
+        return false;
+    }
+    size_t removed = 0;
+    for (const auto &trace : traces) {
+        LOGV("unmounting inherited module mount %s (mnt_id: %u)", trace.target.c_str(), trace.id);
+        if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {
+            ++removed;
+        } else {
+            LOGE("failed to unmount inherited mount %s: %s", trace.target.c_str(), strerror(errno));
+        }
+    }
+    LOGV("removed %zu/%zu inherited module mount(s)", removed, traces.size());
+    return removed > 0;
 }
 

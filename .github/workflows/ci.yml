@@ -109,25 +109,32 @@ jobs:
           unzip "$RELEASE_ZIP" -d "release-artifact"
           unzip "$DEBUG_ZIP" -d "debug-artifact"
 
+      # Artifact storage is a shared quota that can be full on this account. The ZIP that
+      # matters is published as a release asset (tag builds) or kept in the run log, so a
+      # quota error must not fail the build itself.
       - name: Upload Release Artifact
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.prepare_artifacts.outputs.RELEASE_NAME }}
           path: release-artifact/
 
       - name: Upload Debug Artifact
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.prepare_artifacts.outputs.DEBUG_NAME }}
           path: debug-artifact/
 
       - name: Upload Release Symbols
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: release-symbols
           path: zygiskd/build/symbols/release/
 
       - name: Upload Debug Symbols
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: debug-symbols
@@ -148,7 +155,7 @@ jobs:
           fi
 
           SHA256=$(sha256sum "$RELEASE_ZIP" | awk '{print $1}')
-          NOTES=$(printf 'Fork build based on upstream NyaZygisk v2.6-fix with the Magisk su mount protection fix and a first-boot SELinux policy fix.\n\nCommit: %s\nWorkflow: %s\n\nSHA-256: %s' \
+          NOTES=$(printf 'Fork build based on upstream NyaZygisk v2.7 with the Magisk su mount protection fix and an early SELinux policy fix (applied at post-fs-data, before zygote injection).\n\nCommit: %s\nWorkflow: %s\n\nSHA-256: %s' \
             "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}" \
             "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             "$SHA256")
